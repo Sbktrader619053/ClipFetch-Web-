@@ -1,0 +1,19 @@
+{
+  "name": "clipfetch-backend",
+  "version": "1.0.0",
+  "description": "Production-ready Node.js + Express + yt-dlp + FFmpeg backend for ClipFetch video downloader.",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.1.0"
+  }
+}

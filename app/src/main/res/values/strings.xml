@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">ClipFetch</string>
+    <string name="app_tagline">Fast, clean video link extractor &amp; downloader</string>
+    <string name="paste_link_label">Paste video link</string>
+    <string name="paste_link_placeholder">https://www.tiktok.com/... or Instagram / Facebook link</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_download">Download</string>
+    <string name="action_extracting">Extracting video…</string>
+    <string name="action_save_video">Save Video</string>
+    <string name="action_copy_url">Copy Link</string>
+    <string name="action_open_browser">Open</string>
+    <string name="server_settings_title">Node.js Backend Connection</string>
+    <string name="server_url_label">Backend Server URL</string>
+    <string name="action_test_connection">Test Connection</string>
+    <string name="action_save_server">Save Server</string>
+    <string name="recent_downloads_title">Recent Activity</string>
+    <string name="recent_empty_title">No videos fetched yet</string>
+    <string name="recent_empty_subtitle">Paste a TikTok, Facebook, Instagram, or direct MP4 link above to extract and download.</string>
+    <string name="copyright_notice">Personal use only — download videos you own or have permission to save.</string>
+</resources>

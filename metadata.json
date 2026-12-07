@@ -1,0 +1,6 @@
+{
+  "name": "ClipFetch",
+  "description": "Clean video downloader app with a companion Node.js + yt-dlp backend for TikTok, Facebook, and Instagram links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

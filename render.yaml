@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: clipfetch-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: CORS_ORIGIN
+        sync: false
+      - key: MAX_FILE_SIZE_MB
+        value: "100"
+      - key: EXTRACT_TIMEOUT_MS
+        value: "30000"
+      - key: DOWNLOAD_TIMEOUT_MS
+        value: "120000"
+      - key: RATE_LIMIT_WINDOW_MS
+        value: "60000"
+      - key: RATE_LIMIT_MAX_REQUESTS
+        value: "20"
