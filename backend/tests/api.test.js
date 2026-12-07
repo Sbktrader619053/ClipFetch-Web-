@@ -2,13 +2,22 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
 const { createApp } = require('../src/app');
-const { ExtractionError } = require('../src/services/ytDlpService');
+const { ExtractionError, createYtDlpService } = require('../src/services/ytDlpService');
 const { validateVideoUrl, validateFormatId, sanitizeDownloadFilename } = require('../src/utils/urlValidator');
 
 function startTestServer(ytDlpServiceOverrides = {}, configOverrides = {}) {
   const defaultService = {
+    getCachedAvailability() {
+      return {
+        ytDlpAvailable: true,
+        ytDlpVersion: '2026.01.01',
+        ffmpegAvailable: true,
+        checked: true,
+        lastCheckedAt: new Date().toISOString(),
+      };
+    },
     async checkAvailability() {
-      return { ytDlpAvailable: true, ytDlpVersion: '2026.01.01', ffmpegAvailable: true };
+      return this.getCachedAvailability();
     },
     async extractMetadata(url, platform) {
       return {
@@ -86,16 +95,153 @@ test('Format ID validator rejects CLI flag injection attempts', () => {
   assert.equal(validateFormatId('18; rm -rf /').valid, false);
 });
 
-test('GET /api/health returns service status and engine readiness', async () => {
-  const srv = await startTestServer();
+test('GET /api/health responds immediately without waiting for slow subprocesses and never falsely reports available', async () => {
+  let probeCalls = 0;
+  let resolveProbes;
+  const probeGate = new Promise((resolve) => {
+    resolveProbes = resolve;
+  });
+
+  const service = createYtDlpService({
+    runBinary: async (bin) => {
+      probeCalls += 1;
+      await probeGate;
+      return { stdout: bin.includes('yt-dlp') ? '2026.05.01\n' : 'ffmpeg version 7.0\n', stderr: '' };
+    },
+  });
+
+  const stopChecks = service.startBackgroundHealthChecks(0);
+  const srv = await startTestServer(service);
+
   try {
+    const start = Date.now();
     const res = await fetch(`${srv.baseUrl}/api/health`);
+    const elapsedMs = Date.now() - start;
+
     assert.equal(res.status, 200);
+    assert.ok(elapsedMs < 250, `Expected /api/health to respond quickly, took ${elapsedMs}ms`);
+
+    const initial = await res.json();
+    assert.equal(initial.status, 'ok');
+    assert.equal(initial.ytDlpAvailable, false);
+    assert.equal(initial.ytDlpVersion, null);
+    assert.equal(initial.ffmpegAvailable, false);
+    assert.deepEqual(initial.supportedPlatforms, ['TikTok', 'Facebook', 'Instagram']);
+    assert.equal(probeCalls, 2); // yt-dlp + ffmpeg started concurrently via Promise.all
+
+    // Release background probes and verify cache updates
+    resolveProbes();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const resAfter = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(resAfter.status, 200);
+    const updated = await resAfter.json();
+    assert.equal(updated.status, 'ok');
+    assert.equal(updated.ytDlpAvailable, true);
+    assert.equal(updated.ytDlpVersion, '2026.05.01');
+    assert.equal(updated.ffmpegAvailable, true);
+    assert.equal(probeCalls, 2); // Health requests never spawned new subprocesses
+  } finally {
+    stopChecks();
+    resolveProbes();
+    await srv.close();
+  }
+});
+
+test('GET /api/health remains fast when yt-dlp is unavailable', async () => {
+  const service = createYtDlpService({
+    runBinary: async (bin) => {
+      if (bin.includes('yt-dlp')) {
+        throw new ExtractionError('Video extraction engine (yt-dlp) is not available on this server.', 503, 'ENGINE_UNAVAILABLE');
+      }
+      return { stdout: 'ffmpeg version 7.0\n', stderr: '' };
+    },
+  });
+
+  await service.checkAvailability();
+  const srv = await startTestServer(service);
+
+  try {
+    const start = Date.now();
+    const res = await fetch(`${srv.baseUrl}/api/health`);
+    const elapsedMs = Date.now() - start;
+
+    assert.equal(res.status, 200);
+    assert.ok(elapsedMs < 250, `Expected fast response, took ${elapsedMs}ms`);
+    const data = await res.json();
+    assert.equal(data.status, 'ok');
+    assert.equal(data.ytDlpAvailable, false);
+    assert.equal(data.ytDlpVersion, null);
+    assert.equal(data.ffmpegAvailable, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('GET /api/health remains fast when FFmpeg is unavailable', async () => {
+  const service = createYtDlpService({
+    runBinary: async (bin) => {
+      if (bin.includes('ffmpeg')) {
+        throw new ExtractionError('Media processing engine (FFmpeg) is not available on this server.', 503, 'ENGINE_UNAVAILABLE');
+      }
+      return { stdout: '2026.05.01\n', stderr: '' };
+    },
+  });
+
+  await service.checkAvailability();
+  const srv = await startTestServer(service);
+
+  try {
+    const start = Date.now();
+    const res = await fetch(`${srv.baseUrl}/api/health`);
+    const elapsedMs = Date.now() - start;
+
+    assert.equal(res.status, 200);
+    assert.ok(elapsedMs < 250, `Expected fast response, took ${elapsedMs}ms`);
     const data = await res.json();
     assert.equal(data.status, 'ok');
     assert.equal(data.ytDlpAvailable, true);
-    assert.equal(data.ffmpegAvailable, true);
-    assert.deepEqual(data.supportedPlatforms, ['TikTok', 'Facebook', 'Instagram']);
+    assert.equal(data.ytDlpVersion, '2026.05.01');
+    assert.equal(data.ffmpegAvailable, false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Concurrent /api/health and overlapping checkAvailability calls do not trigger duplicate subprocess executions', async () => {
+  let probeCalls = 0;
+  const service = createYtDlpService({
+    runBinary: async (bin) => {
+      probeCalls += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      return { stdout: bin.includes('yt-dlp') ? '2026.05.01\n' : 'ffmpeg version 7.0\n', stderr: '' };
+    },
+  });
+
+  // Fire 5 overlapping background checks simultaneously — should coalesce into 1 yt-dlp + 1 ffmpeg call
+  const checks = Promise.all([
+    service.checkAvailability(),
+    service.checkAvailability(),
+    service.checkAvailability(),
+    service.checkAvailability(),
+    service.checkAvailability(),
+  ]);
+
+  const srv = await startTestServer(service);
+  try {
+    // Fire 10 concurrent /api/health requests while check is in flight
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () => fetch(`${srv.baseUrl}/api/health`)),
+    );
+    for (const res of responses) {
+      assert.equal(res.status, 200);
+    }
+
+    const results = await checks;
+    assert.equal(results.length, 5);
+    assert.equal(results[0].ytDlpAvailable, true);
+    assert.equal(results[0].ffmpegAvailable, true);
+    assert.equal(probeCalls, 2); // Exactly 1 yt-dlp probe + 1 ffmpeg probe total
   } finally {
     await srv.close();
   }
@@ -125,6 +271,49 @@ test('POST /api/extract validates domains and extracts supported videos', async 
     assert.equal(okData.platform, 'TikTok');
     assert.equal(okData.formats.length, 1);
     assert.equal(okData.formats[0].formatId, 'mp4_720p');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('POST /api/extract and POST /api/download return 503 ENGINE_UNAVAILABLE when engines are missing', async () => {
+  const srv = await startTestServer({
+    async extractMetadata() {
+      throw new ExtractionError(
+        'Video extraction engine (yt-dlp) is not available on this server.',
+        503,
+        'ENGINE_UNAVAILABLE',
+      );
+    },
+    async downloadToTempFile() {
+      throw new ExtractionError(
+        'Media processing engine (FFmpeg) is not available on this server.',
+        503,
+        'ENGINE_UNAVAILABLE',
+      );
+    },
+  });
+
+  try {
+    const extractRes = await fetch(`${srv.baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://www.tiktok.com/@creator/video/999' }),
+    });
+    assert.equal(extractRes.status, 503);
+    const extractBody = await extractRes.json();
+    assert.equal(extractBody.code, 'ENGINE_UNAVAILABLE');
+    assert.equal('stack' in extractBody, false);
+
+    const downloadRes = await fetch(`${srv.baseUrl}/api/download`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://www.instagram.com/reel/Cxyz123/', formatId: 'best' }),
+    });
+    assert.equal(downloadRes.status, 503);
+    const downloadBody = await downloadRes.json();
+    assert.equal(downloadBody.code, 'ENGINE_UNAVAILABLE');
+    assert.equal('stack' in downloadBody, false);
   } finally {
     await srv.close();
   }

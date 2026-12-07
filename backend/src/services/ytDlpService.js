@@ -68,6 +68,15 @@ function runBinary(bin, args, options = {}) {
               ),
             );
           }
+          if (rawStderr.includes('ffmpeg') && (rawStderr.includes('not installed') || rawStderr.includes('not found'))) {
+            return reject(
+              new ExtractionError(
+                'Media processing engine (FFmpeg) is not available on this server.',
+                503,
+                'ENGINE_UNAVAILABLE',
+              ),
+            );
+          }
           if (rawStderr.includes('not available') || rawStderr.includes('removed') || rawStderr.includes('404')) {
             return reject(
               new ExtractionError(
@@ -229,30 +238,99 @@ function getContentTypeForExt(ext) {
   }
 }
 
-function createYtDlpService() {
+function createYtDlpService(serviceOptions = {}) {
+  const probeRunner = serviceOptions.runBinary || runBinary;
+  const probeTimeoutMs = serviceOptions.probeTimeoutMs || 5000;
+  const defaultRefreshIntervalMs = serviceOptions.refreshIntervalMs || 5 * 60 * 1000;
+
+  // Never report engines as available before a real background probe succeeds
+  let cachedAvailability = {
+    ytDlpAvailable: false,
+    ytDlpVersion: null,
+    ffmpegAvailable: false,
+    checked: false,
+    lastCheckedAt: null,
+  };
+
+  let inFlightCheck = null;
+  let refreshTimer = null;
+
+  async function probeYtDlp() {
+    try {
+      const { stdout } = await probeRunner(config.ytDlpBin, ['--version'], { timeoutMs: probeTimeoutMs });
+      return {
+        ytDlpAvailable: true,
+        ytDlpVersion: String(stdout || '').trim() || null,
+      };
+    } catch {
+      return {
+        ytDlpAvailable: false,
+        ytDlpVersion: null,
+      };
+    }
+  }
+
+  async function probeFfmpeg() {
+    try {
+      await probeRunner(config.ffmpegBin, ['-version'], { timeoutMs: probeTimeoutMs });
+      return { ffmpegAvailable: true };
+    } catch {
+      return { ffmpegAvailable: false };
+    }
+  }
+
+  function checkAvailability() {
+    if (inFlightCheck) {
+      return inFlightCheck;
+    }
+
+    inFlightCheck = Promise.all([probeYtDlp(), probeFfmpeg()])
+      .then(([ytDlpResult, ffmpegResult]) => {
+        cachedAvailability = {
+          ytDlpAvailable: ytDlpResult.ytDlpAvailable,
+          ytDlpVersion: ytDlpResult.ytDlpVersion,
+          ffmpegAvailable: ffmpegResult.ffmpegAvailable,
+          checked: true,
+          lastCheckedAt: new Date().toISOString(),
+        };
+        return { ...cachedAvailability };
+      })
+      .finally(() => {
+        inFlightCheck = null;
+      });
+
+    return inFlightCheck;
+  }
+
+  function getCachedAvailability() {
+    return { ...cachedAvailability };
+  }
+
+  function startBackgroundHealthChecks(intervalMs = defaultRefreshIntervalMs) {
+    // Trigger initial asynchronous probe without blocking HTTP startup or /api/health
+    void checkAvailability();
+
+    if (!refreshTimer && intervalMs > 0) {
+      refreshTimer = setInterval(() => {
+        void checkAvailability();
+      }, intervalMs);
+      if (typeof refreshTimer.unref === 'function') {
+        refreshTimer.unref();
+      }
+    }
+
+    return () => {
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+    };
+  }
+
   return {
-    async checkAvailability() {
-      let ytDlpAvailable = false;
-      let ytDlpVersion = null;
-      let ffmpegAvailable = false;
-
-      try {
-        const { stdout } = await runBinary(config.ytDlpBin, ['--version'], { timeoutMs: 5000 });
-        ytDlpAvailable = true;
-        ytDlpVersion = stdout.trim() || null;
-      } catch {
-        ytDlpAvailable = false;
-      }
-
-      try {
-        await runBinary(config.ffmpegBin, ['-version'], { timeoutMs: 5000 });
-        ffmpegAvailable = true;
-      } catch {
-        ffmpegAvailable = false;
-      }
-
-      return { ytDlpAvailable, ytDlpVersion, ffmpegAvailable };
-    },
+    checkAvailability,
+    getCachedAvailability,
+    startBackgroundHealthChecks,
 
     async extractMetadata(validatedUrl, platform, signal) {
       const args = [

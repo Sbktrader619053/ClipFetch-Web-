@@ -67,15 +67,26 @@ function createApp(options = {}) {
   });
 
   // Health check route used by Render and Frontend status indicator
-  app.get('/api/health', async (_req, res) => {
-    const engine = await ytDlpService.checkAvailability();
+  // Responds immediately from cached state with zero subprocess execution in the request path
+  app.get('/api/health', (_req, res) => {
+    const engine =
+      typeof ytDlpService.getCachedAvailability === 'function'
+        ? ytDlpService.getCachedAvailability()
+        : {
+            ytDlpAvailable: false,
+            ytDlpVersion: null,
+            ffmpegAvailable: false,
+            checked: false,
+            lastCheckedAt: null,
+          };
+
     res.status(200).json({
       status: 'ok',
       service: 'clipfetch-api',
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-      ytDlpAvailable: engine.ytDlpAvailable,
-      ytDlpVersion: engine.ytDlpVersion,
-      ffmpegAvailable: engine.ffmpegAvailable,
+      ytDlpAvailable: Boolean(engine.ytDlpAvailable),
+      ytDlpVersion: engine.ytDlpVersion ?? null,
+      ffmpegAvailable: Boolean(engine.ffmpegAvailable),
       maxFileSizeMb: appConfig.maxFileSizeMb,
       supportedPlatforms: ['TikTok', 'Facebook', 'Instagram'],
       timestamp: new Date().toISOString(),
