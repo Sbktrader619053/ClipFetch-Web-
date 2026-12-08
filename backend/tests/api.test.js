@@ -59,7 +59,17 @@ function startTestServer(ytDlpServiceOverrides = {}, configOverrides = {}) {
     ...ytDlpServiceOverrides,
   };
 
-  const app = createApp({ ytDlpService: defaultService, config: configOverrides });
+  const defaultResolvePublicHost = async (hostname) => ({
+    valid: true,
+    hostname,
+    addresses: [{ address: '93.184.216.34', family: 4 }],
+  });
+
+  const app = createApp({
+    ytDlpService: defaultService,
+    config: configOverrides,
+    resolvePublicHost: configOverrides.resolvePublicHost || defaultResolvePublicHost,
+  });
   return new Promise((resolve) => {
     const server = app.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
@@ -571,8 +581,13 @@ test('Missing executable triggers real ENOENT handling with sanitized diagnostic
   config.ytDlpBin = 'clipfetch-nonexistent-yt-dlp-binary';
 
   try {
-    const service = createYtDlpService({
+      const service = createYtDlpService({
       probeTimeoutMs: 15000,
+      resolvePublicHost: async (hostname) => ({
+        valid: true,
+        hostname,
+        addresses: [{ address: '93.184.216.34', family: 4 }],
+      }),
       logger: {
         warn(message, meta) {
           warnings.push({ message, meta });
@@ -580,37 +595,41 @@ test('Missing executable triggers real ENOENT handling with sanitized diagnostic
       },
     });
 
-    const status = await service.checkAvailability();
-    assert.equal(status.ytDlpAvailable, false);
-    assert.equal(status.ytDlpVersion, null);
-
-    const ytWarning = warnings.find((w) => w.meta.engine === 'yt-dlp');
-    assert.ok(ytWarning);
-    assert.equal(ytWarning.meta.code, 'ENGINE_UNAVAILABLE');
-    assert.equal(ytWarning.meta.errnoCode, 'ENOENT');
-
-    const srv = await startTestServer(service);
     try {
-      const start = Date.now();
-      const healthRes = await fetch(`${srv.baseUrl}/api/health`);
-      const elapsedMs = Date.now() - start;
-      assert.equal(healthRes.status, 200);
-      assert.ok(elapsedMs < 250);
-      const healthData = await healthRes.json();
-      assert.equal(healthData.status, 'ok');
-      assert.equal(healthData.ytDlpAvailable, false);
+      const status = await service.checkAvailability();
+      assert.equal(status.ytDlpAvailable, false);
+      assert.equal(status.ytDlpVersion, null);
 
-      const extractRes = await fetch(`${srv.baseUrl}/api/extract`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: 'https://www.tiktok.com/@creator/video/999' }),
-      });
-      assert.equal(extractRes.status, 503);
-      const extractData = await extractRes.json();
-      assert.equal(extractData.code, 'ENGINE_UNAVAILABLE');
-      assert.equal(extractData.error.includes('clipfetch-nonexistent'), false);
+      const ytWarning = warnings.find((w) => w.meta.engine === 'yt-dlp');
+      assert.ok(ytWarning);
+      assert.equal(ytWarning.meta.code, 'ENGINE_UNAVAILABLE');
+      assert.equal(ytWarning.meta.errnoCode, 'ENOENT');
+
+      const srv = await startTestServer(service);
+      try {
+        const start = Date.now();
+        const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+        const elapsedMs = Date.now() - start;
+        assert.equal(healthRes.status, 200);
+        assert.ok(elapsedMs < 250);
+        const healthData = await healthRes.json();
+        assert.equal(healthData.status, 'ok');
+        assert.equal(healthData.ytDlpAvailable, false);
+
+        const extractRes = await fetch(`${srv.baseUrl}/api/extract`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: 'https://www.tiktok.com/@creator/video/999' }),
+        });
+        assert.equal(extractRes.status, 503);
+        const extractData = await extractRes.json();
+        assert.equal(extractData.code, 'ENGINE_UNAVAILABLE');
+        assert.equal(extractData.error.includes('clipfetch-nonexistent'), false);
+      } finally {
+        await srv.close();
+      }
     } finally {
-      await srv.close();
+      await service.shutdown();
     }
   } finally {
     config.ytDlpBin = originalBin;

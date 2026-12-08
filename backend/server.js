@@ -21,6 +21,11 @@ const server = app.listen(config.port, HOST, () => {
   stopBackgroundHealthChecks = ytDlpService.startBackgroundHealthChecks();
 });
 
+// Protect against slow-header / hung-connection resource exhaustion while allowing full video streams
+server.headersTimeout = 15000;
+server.keepAliveTimeout = 65000;
+server.requestTimeout = config.downloadTimeoutMs + 60000;
+
 let shuttingDown = false;
 function shutdown(signal) {
   if (shuttingDown) return;
@@ -28,8 +33,19 @@ function shutdown(signal) {
   console.log(`Received ${signal}, shutting down ClipFetch API gracefully...`);
   stopBackgroundHealthChecks();
   clearInterval(cleanupInterval);
+
+  const forceExitTimer = setTimeout(() => {
+    process.exit(0);
+  }, 10000);
+  if (typeof forceExitTimer.unref === 'function') {
+    forceExitTimer.unref();
+  }
+
   server.close(() => {
-    cleanupStaleTempDirs(0).finally(() => process.exit(0));
+    Promise.resolve()
+      .then(() => (typeof ytDlpService.shutdown === 'function' ? ytDlpService.shutdown() : undefined))
+      .then(() => cleanupStaleTempDirs(0))
+      .finally(() => process.exit(0));
   });
 }
 

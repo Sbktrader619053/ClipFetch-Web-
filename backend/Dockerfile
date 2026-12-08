@@ -21,8 +21,8 @@ RUN npm install --omit=dev
 COPY server.js ./
 COPY src ./src
 
-# Prepare ephemeral temp directory owned by non-root node user
-RUN mkdir -p /tmp/clipfetch-downloads && chown -R node:node /app /tmp/clipfetch-downloads
+# Prepare ephemeral temp directory owned exclusively by non-root node user
+RUN mkdir -p /tmp/clipfetch-downloads && chown -R node:node /app /tmp/clipfetch-downloads && chmod 700 /tmp/clipfetch-downloads
 
 USER node
 

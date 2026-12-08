@@ -2,9 +2,18 @@ const crypto = require('crypto');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
-const { execFile } = require('child_process');
+const { spawn } = require('child_process');
 const config = require('../config');
-const { isSafeHttpUrl, sanitizeDownloadFilename } = require('../utils/urlValidator');
+const {
+  isSafeHttpUrl,
+  resolveAndValidatePublicHost,
+  sanitizeDownloadFilename,
+} = require('../utils/urlValidator');
+const { createEgressProxy } = require('../utils/egressProxy');
+
+const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES = 256 * 1024;
+const SIGKILL_GRACE_MS = 3000;
 
 class ExtractionError extends Error {
   constructor(message, statusCode = 502, code = 'EXTRACTION_FAILED', diagnostic = null) {
@@ -16,50 +25,289 @@ class ExtractionError extends Error {
   }
 }
 
-function runBinary(bin, args, options = {}) {
-  const { timeoutMs = config.extractTimeoutMs, signal } = options;
+function buildSanitizedChildEnv(proxyUrl = null) {
+  const safeEnv = {
+    PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    HOME: process.env.HOME || '/tmp',
+    TMPDIR: config.tempBaseDir,
+    LANG: process.env.LANG || 'C.UTF-8',
+    PYTHONUNBUFFERED: '1',
+  };
 
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      bin,
-      args,
-      {
-        timeout: timeoutMs,
-        maxBuffer: 8 * 1024 * 1024,
-        windowsHide: true,
-        shell: false,
-      },
-      (error, stdout, stderr) => {
-        if (error) {
+  if (process.env.LC_ALL) safeEnv.LC_ALL = process.env.LC_ALL;
+  if (process.env.SSL_CERT_FILE) safeEnv.SSL_CERT_FILE = process.env.SSL_CERT_FILE;
+  if (process.env.SSL_CERT_DIR) safeEnv.SSL_CERT_DIR = process.env.SSL_CERT_DIR;
+
+  if (proxyUrl) {
+    safeEnv.HTTP_PROXY = proxyUrl;
+    safeEnv.HTTPS_PROXY = proxyUrl;
+    safeEnv.http_proxy = proxyUrl;
+    safeEnv.https_proxy = proxyUrl;
+    safeEnv.ALL_PROXY = proxyUrl;
+    safeEnv.all_proxy = proxyUrl;
+    // Explicitly clear NO_PROXY so subprocesses cannot bypass the validating egress proxy
+    safeEnv.NO_PROXY = '';
+    safeEnv.no_proxy = '';
+  }
+
+  return safeEnv;
+}
+
+function killProcessTree(child, useProcessGroup) {
+  if (!child || child.exitCode !== null || child.killed) {
+    return () => {};
+  }
+
+  const sendSignal = (sig) => {
+    try {
+      if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+        process.kill(-child.pid, sig);
+        return;
+      }
+    } catch {
+      // Fallback to direct child signal if process group already exited or unsupported
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // Process already exited
+    }
+  };
+
+  sendSignal('SIGTERM');
+
+  const escalationTimer = setTimeout(() => {
+    if (child.exitCode === null) {
+      sendSignal('SIGKILL');
+    }
+  }, SIGKILL_GRACE_MS);
+
+  if (typeof escalationTimer.unref === 'function') {
+    escalationTimer.unref();
+  }
+
+  return () => clearTimeout(escalationTimer);
+}
+
+function createProcessRunner() {
+  const activeChildren = new Set();
+
+  function runBinary(bin, args, options = {}) {
+    const {
+      timeoutMs = config.extractTimeoutMs,
+      signal,
+      proxyUrl = null,
+      maxStdoutBytes = MAX_STDOUT_BYTES,
+      maxStderrBytes = MAX_STDERR_BYTES,
+    } = options;
+
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        return reject(new ExtractionError('Request was cancelled.', 499, 'ABORTED'));
+      }
+
+      const useProcessGroup = process.platform !== 'win32';
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+      let stdoutExceeded = false;
+      let clearEscalation = () => {};
+
+      const stdoutChunks = [];
+      const stderrChunks = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+
+      let child;
+      try {
+        child = spawn(bin, args, {
+          shell: false,
+          windowsHide: true,
+          detached: useProcessGroup,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: buildSanitizedChildEnv(proxyUrl),
+        });
+      } catch (spawnErr) {
+        const errnoCode = spawnErr && spawnErr.code ? String(spawnErr.code) : null;
+        if (errnoCode === 'ENOENT') {
+          return reject(
+            new ExtractionError(
+              'Video extraction engine (yt-dlp) is not available on this server.',
+              503,
+              'ENGINE_UNAVAILABLE',
+              { errnoCode: 'ENOENT', signal: null, killed: false },
+            ),
+          );
+        }
+        return reject(
+          new ExtractionError(
+            'Unable to start media processing engine.',
+            503,
+            'ENGINE_UNAVAILABLE',
+            { errnoCode, signal: null, killed: false },
+          ),
+        );
+      }
+
+      const entry = { child, useProcessGroup };
+      activeChildren.add(entry);
+
+      const finish = (err, value) => {
+        if (settled) return;
+        settled = true;
+        activeChildren.delete(entry);
+        clearTimeout(timeoutTimer);
+        clearEscalation();
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+        if (err) {
+          reject(err);
+        } else {
+          resolve(value);
+        }
+      };
+
+      const terminateChild = () => {
+        clearEscalation();
+        clearEscalation = killProcessTree(child, useProcessGroup);
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, timeoutMs);
+      if (typeof timeoutTimer.unref === 'function') {
+        timeoutTimer.unref();
+      }
+
+      const onAbort = () => {
+        aborted = true;
+        terminateChild();
+      };
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      if (child.stdout) {
+        child.stdout.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          stdoutBytes += buf.length;
+          if (stdoutBytes > maxStdoutBytes) {
+            stdoutExceeded = true;
+            terminateChild();
+            return;
+          }
+          stdoutChunks.push(buf);
+        });
+      }
+
+      if (child.stderr) {
+        child.stderr.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (stderrBytes < maxStderrBytes) {
+            const remaining = maxStderrBytes - stderrBytes;
+            stderrChunks.push(buf.length > remaining ? buf.subarray(0, remaining) : buf);
+            stderrBytes += Math.min(buf.length, remaining);
+          }
+        });
+      }
+
+      child.once('error', (error) => {
+        const diagnostic = {
+          errnoCode: typeof error.code === 'string' || typeof error.code === 'number' ? String(error.code) : null,
+          signal: null,
+          killed: false,
+        };
+        if (error.code === 'ENOENT') {
+          return finish(
+            new ExtractionError(
+              'Video extraction engine (yt-dlp) is not available on this server.',
+              503,
+              'ENGINE_UNAVAILABLE',
+              diagnostic,
+            ),
+          );
+        }
+        return finish(
+          new ExtractionError(
+            'Unable to start media processing engine.',
+            503,
+            'ENGINE_UNAVAILABLE',
+            diagnostic,
+          ),
+        );
+      });
+
+      child.once('close', (exitCode, exitSignal) => {
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+
+        if (aborted) {
+          return finish(
+            new ExtractionError('Request was cancelled.', 499, 'ABORTED', {
+              errnoCode: 'ABORTED',
+              signal: exitSignal ? String(exitSignal) : 'SIGTERM',
+              killed: true,
+            }),
+          );
+        }
+
+        if (timedOut) {
+          return finish(
+            new ExtractionError(
+              'The video extraction timed out. Please try again in a moment.',
+              504,
+              'TIMEOUT',
+              {
+                errnoCode: 'ETIMEDOUT',
+                signal: exitSignal ? String(exitSignal) : 'SIGTERM',
+                killed: true,
+              },
+            ),
+          );
+        }
+
+        if (stdoutExceeded) {
+          return finish(
+            new ExtractionError(
+              'The video metadata response exceeded safety limits.',
+              502,
+              'OUTPUT_LIMIT_EXCEEDED',
+              {
+                errnoCode: 'MAXBUFFER',
+                signal: exitSignal ? String(exitSignal) : 'SIGTERM',
+                killed: true,
+              },
+            ),
+          );
+        }
+
+        if (exitCode !== 0 || exitSignal) {
           const diagnostic = {
-            errnoCode: typeof error.code === 'string' || typeof error.code === 'number' ? String(error.code) : null,
-            signal: error.signal ? String(error.signal) : null,
-            killed: Boolean(error.killed),
+            errnoCode: exitCode !== null ? String(exitCode) : null,
+            signal: exitSignal ? String(exitSignal) : null,
+            killed: Boolean(exitSignal),
           };
-          if (error.killed || error.signal === 'SIGTERM' || error.code === 'ETIMEDOUT') {
-            return reject(
-              new ExtractionError(
-                'The video extraction timed out. Please try again in a moment.',
-                504,
-                'TIMEOUT',
-                diagnostic,
-              ),
-            );
-          }
-          if (error.code === 'ENOENT') {
-            return reject(
-              new ExtractionError(
-                'Video extraction engine (yt-dlp) is not available on this server.',
-                503,
-                'ENGINE_UNAVAILABLE',
-                diagnostic,
-              ),
-            );
-          }
 
-          const rawStderr = String(stderr || error.message || '').toLowerCase();
+          const rawStderr = stderr.toLowerCase();
+          if (
+            rawStderr.includes('tunnel connection failed: 403') ||
+            rawStderr.includes('plain http egress is blocked') ||
+            (rawStderr.includes('proxy') && rawStderr.includes('403'))
+          ) {
+            return finish(
+              new ExtractionError(
+                'Blocked an unsafe network redirect or restricted destination.',
+                403,
+                'SSRF_BLOCKED',
+                diagnostic,
+              ),
+            );
+          }
           if (rawStderr.includes('private') || rawStderr.includes('login') || rawStderr.includes('sign in')) {
-            return reject(
+            return finish(
               new ExtractionError(
                 'This video appears to be private or requires login. ClipFetch only supports publicly accessible videos.',
                 403,
@@ -68,7 +316,7 @@ function runBinary(bin, args, options = {}) {
             );
           }
           if (rawStderr.includes('max-filesize') || rawStderr.includes('file is larger than max-filesize')) {
-            return reject(
+            return finish(
               new ExtractionError(
                 `This video exceeds the ${config.maxFileSizeMb} MB download limit.`,
                 413,
@@ -77,7 +325,7 @@ function runBinary(bin, args, options = {}) {
             );
           }
           if (rawStderr.includes('ffmpeg') && (rawStderr.includes('not installed') || rawStderr.includes('not found'))) {
-            return reject(
+            return finish(
               new ExtractionError(
                 'Media processing engine (FFmpeg) is not available on this server.',
                 503,
@@ -86,7 +334,7 @@ function runBinary(bin, args, options = {}) {
             );
           }
           if (rawStderr.includes('not available') || rawStderr.includes('removed') || rawStderr.includes('404')) {
-            return reject(
+            return finish(
               new ExtractionError(
                 'This video is unavailable or has been removed.',
                 404,
@@ -95,7 +343,7 @@ function runBinary(bin, args, options = {}) {
             );
           }
 
-          return reject(
+          return finish(
             new ExtractionError(
               'Unable to extract this video right now. Verify the link is public and try again.',
               502,
@@ -105,27 +353,26 @@ function runBinary(bin, args, options = {}) {
           );
         }
 
-        return resolve({ stdout, stderr });
-      },
-    );
+        return finish(null, { stdout, stderr });
+      });
+    });
+  }
 
-    if (signal) {
-      const onAbort = () => {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // Process already exited
-        }
-      };
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-        child.once('exit', () => signal.removeEventListener('abort', onAbort));
-      }
+  function terminateAll() {
+    for (const entry of activeChildren) {
+      killProcessTree(entry.child, entry.useProcessGroup);
     }
-  });
+  }
+
+  return {
+    runBinary,
+    terminateAll,
+    getActiveCount: () => activeChildren.size,
+  };
 }
+
+const defaultRunner = createProcessRunner();
+const runBinary = defaultRunner.runBinary;
 
 function normalizeFormats(info) {
   const rawFormats = Array.isArray(info.formats) ? info.formats : [];
@@ -206,7 +453,7 @@ function normalizeFormats(info) {
 }
 
 async function ensureTempBaseDir() {
-  await fsp.mkdir(config.tempBaseDir, { recursive: true });
+  await fsp.mkdir(config.tempBaseDir, { recursive: true, mode: 0o700 });
 }
 
 async function cleanupStaleTempDirs(maxAgeMs = 15 * 60 * 1000) {
@@ -219,7 +466,7 @@ async function cleanupStaleTempDirs(maxAgeMs = 15 * 60 * 1000) {
         const fullPath = path.resolve(config.tempBaseDir, entry.name);
         if (!fullPath.startsWith(config.tempBaseDir + path.sep)) return;
         try {
-          const stat = await fsp.stat(fullPath);
+          const stat = await fsp.lstat(fullPath);
           if (now - stat.mtimeMs > maxAgeMs) {
             await fsp.rm(fullPath, { recursive: true, force: true });
           }
@@ -248,12 +495,16 @@ function getContentTypeForExt(ext) {
 }
 
 function createYtDlpService(serviceOptions = {}) {
-  const probeRunner = serviceOptions.runBinary || runBinary;
+  const processRunner = createProcessRunner();
+  const binaryRunner = serviceOptions.runBinary || processRunner.runBinary;
   const probeTimeoutMs = serviceOptions.probeTimeoutMs ?? config.engineProbeTimeoutMs;
   const defaultRefreshIntervalMs = serviceOptions.refreshIntervalMs ?? 5 * 60 * 1000;
   const retryDelayMs = serviceOptions.retryDelayMs ?? 15 * 1000;
   const maxStartupRetries = serviceOptions.maxStartupRetries ?? 3;
   const logger = serviceOptions.logger || console;
+  const useEgressProxy = serviceOptions.useEgressProxy !== false;
+  const resolvePublicHost = serviceOptions.resolvePublicHost || resolveAndValidatePublicHost;
+  const egressProxy = serviceOptions.egressProxy || (useEgressProxy ? createEgressProxy({ logger }) : null);
 
   // Never report engines as available before a real background probe succeeds
   let cachedAvailability = {
@@ -288,7 +539,7 @@ function createYtDlpService(serviceOptions = {}) {
 
   async function probeYtDlp() {
     try {
-      const { stdout } = await probeRunner(config.ytDlpBin, ['--version'], { timeoutMs: probeTimeoutMs });
+      const { stdout } = await binaryRunner(config.ytDlpBin, ['--version'], { timeoutMs: probeTimeoutMs });
       return {
         ytDlpAvailable: true,
         ytDlpVersion: String(stdout || '').trim() || null,
@@ -304,7 +555,7 @@ function createYtDlpService(serviceOptions = {}) {
 
   async function probeFfmpeg() {
     try {
-      await probeRunner(config.ffmpegBin, ['-version'], { timeoutMs: probeTimeoutMs });
+      await binaryRunner(config.ffmpegBin, ['-version'], { timeoutMs: probeTimeoutMs });
       return { ffmpegAvailable: true };
     } catch (err) {
       logSanitizedProbeFailure('ffmpeg', err);
@@ -399,26 +650,75 @@ function createYtDlpService(serviceOptions = {}) {
     return stopBackgroundHealthChecks;
   }
 
+  async function verifyHostDnsBeforeExecution(validatedUrl) {
+    let hostname;
+    try {
+      hostname = new URL(validatedUrl).hostname;
+    } catch {
+      throw new ExtractionError('Invalid destination URL.', 400, 'INVALID_URL');
+    }
+
+    const dnsCheck = await resolvePublicHost(hostname);
+    if (!dnsCheck.valid) {
+      throw new ExtractionError(
+        dnsCheck.error || 'Destination resolved to a restricted or non-public network address.',
+        403,
+        'SSRF_BLOCKED',
+      );
+    }
+  }
+
+  async function getActiveProxyUrl() {
+    if (!egressProxy) return null;
+    try {
+      return await egressProxy.ensureStarted();
+    } catch {
+      // Fail closed if the validating egress proxy cannot be started
+      throw new ExtractionError(
+        'Secure outbound network protection is temporarily unavailable. Please try again.',
+        503,
+        'EGRESS_PROXY_UNAVAILABLE',
+      );
+    }
+  }
+
+  async function shutdown() {
+    stopBackgroundHealthChecks();
+    processRunner.terminateAll();
+    if (egressProxy) {
+      await egressProxy.close();
+    }
+  }
+
   return {
     checkAvailability,
     getCachedAvailability,
     startBackgroundHealthChecks,
+    stopBackgroundHealthChecks,
+    shutdown,
 
     async extractMetadata(validatedUrl, platform, signal) {
+      await verifyHostDnsBeforeExecution(validatedUrl);
+      const proxyUrl = await getActiveProxyUrl();
+
       const args = [
+        '--ignore-config',
         '--dump-single-json',
         '--no-playlist',
         '--no-warnings',
         '--no-call-home',
         '--socket-timeout',
         '15',
-        '--',
-        validatedUrl,
       ];
+      if (proxyUrl) {
+        args.push('--proxy', proxyUrl);
+      }
+      args.push('--', validatedUrl);
 
-      const { stdout } = await runBinary(config.ytDlpBin, args, {
+      const { stdout } = await binaryRunner(config.ytDlpBin, args, {
         timeoutMs: config.extractTimeoutMs,
         signal,
+        proxyUrl,
       });
 
       let info;
@@ -448,6 +748,9 @@ function createYtDlpService(serviceOptions = {}) {
     },
 
     async downloadToTempFile(validatedUrl, formatId, suggestedTitle, signal) {
+      await verifyHostDnsBeforeExecution(validatedUrl);
+      const proxyUrl = await getActiveProxyUrl();
+
       await ensureTempBaseDir();
       const jobId = crypto.randomUUID();
       const jobDir = path.resolve(config.tempBaseDir, jobId);
@@ -457,7 +760,7 @@ function createYtDlpService(serviceOptions = {}) {
         throw new ExtractionError('Invalid temporary workspace path.', 500, 'INTERNAL_ERROR');
       }
 
-      await fsp.mkdir(jobDir, { recursive: true });
+      await fsp.mkdir(jobDir, { recursive: true, mode: 0o700 });
 
       const cleanup = async () => {
         try {
@@ -475,6 +778,7 @@ function createYtDlpService(serviceOptions = {}) {
             : `${formatId}+bestaudio[ext=m4a]/${formatId}/best[ext=mp4]/best`;
 
         const args = [
+          '--ignore-config',
           '--no-playlist',
           '--no-warnings',
           '--no-call-home',
@@ -489,14 +793,21 @@ function createYtDlpService(serviceOptions = {}) {
           'mp4',
           '--output',
           outputTemplate,
-          '--',
-          validatedUrl,
         ];
+        if (proxyUrl) {
+          args.push('--proxy', proxyUrl);
+        }
+        args.push('--', validatedUrl);
 
-        await runBinary(config.ytDlpBin, args, {
+        await binaryRunner(config.ytDlpBin, args, {
           timeoutMs: config.downloadTimeoutMs,
           signal,
+          proxyUrl,
         });
+
+        if (signal && signal.aborted) {
+          throw new ExtractionError('Request was cancelled.', 499, 'ABORTED');
+        }
 
         const files = await fsp.readdir(jobDir);
         const mediaFile = files.find((name) => !name.endsWith('.part') && !name.endsWith('.ytdl'));
@@ -513,7 +824,12 @@ function createYtDlpService(serviceOptions = {}) {
           throw new ExtractionError('Invalid output file path.', 500, 'INTERNAL_ERROR');
         }
 
-        const stat = await fsp.stat(resolvedFile);
+        // Reject symlinks or non-regular files inside the temp workspace
+        const stat = await fsp.lstat(resolvedFile);
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          throw new ExtractionError('Invalid downloaded media file.', 502, 'INVALID_OUTPUT');
+        }
+
         const maxBytes = config.maxFileSizeMb * 1024 * 1024;
         if (stat.size <= 0) {
           throw new ExtractionError('Downloaded video file was empty.', 502, 'EMPTY_DOWNLOAD');
@@ -547,6 +863,8 @@ function createYtDlpService(serviceOptions = {}) {
 
 module.exports = {
   ExtractionError,
+  createProcessRunner,
   createYtDlpService,
   cleanupStaleTempDirs,
+  runBinary,
 };
