@@ -7,11 +7,12 @@ const config = require('../config');
 const { isSafeHttpUrl, sanitizeDownloadFilename } = require('../utils/urlValidator');
 
 class ExtractionError extends Error {
-  constructor(message, statusCode = 502, code = 'EXTRACTION_FAILED') {
+  constructor(message, statusCode = 502, code = 'EXTRACTION_FAILED', diagnostic = null) {
     super(message);
     this.name = 'ExtractionError';
     this.statusCode = statusCode;
     this.code = code;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -30,12 +31,18 @@ function runBinary(bin, args, options = {}) {
       },
       (error, stdout, stderr) => {
         if (error) {
+          const diagnostic = {
+            errnoCode: typeof error.code === 'string' || typeof error.code === 'number' ? String(error.code) : null,
+            signal: error.signal ? String(error.signal) : null,
+            killed: Boolean(error.killed),
+          };
           if (error.killed || error.signal === 'SIGTERM' || error.code === 'ETIMEDOUT') {
             return reject(
               new ExtractionError(
                 'The video extraction timed out. Please try again in a moment.',
                 504,
                 'TIMEOUT',
+                diagnostic,
               ),
             );
           }
@@ -45,6 +52,7 @@ function runBinary(bin, args, options = {}) {
                 'Video extraction engine (yt-dlp) is not available on this server.',
                 503,
                 'ENGINE_UNAVAILABLE',
+                diagnostic,
               ),
             );
           }
@@ -92,6 +100,7 @@ function runBinary(bin, args, options = {}) {
               'Unable to extract this video right now. Verify the link is public and try again.',
               502,
               'EXTRACTION_FAILED',
+              diagnostic,
             ),
           );
         }
@@ -240,8 +249,11 @@ function getContentTypeForExt(ext) {
 
 function createYtDlpService(serviceOptions = {}) {
   const probeRunner = serviceOptions.runBinary || runBinary;
-  const probeTimeoutMs = serviceOptions.probeTimeoutMs || 5000;
-  const defaultRefreshIntervalMs = serviceOptions.refreshIntervalMs || 5 * 60 * 1000;
+  const probeTimeoutMs = serviceOptions.probeTimeoutMs ?? config.engineProbeTimeoutMs;
+  const defaultRefreshIntervalMs = serviceOptions.refreshIntervalMs ?? 5 * 60 * 1000;
+  const retryDelayMs = serviceOptions.retryDelayMs ?? 15 * 1000;
+  const maxStartupRetries = serviceOptions.maxStartupRetries ?? 3;
+  const logger = serviceOptions.logger || console;
 
   // Never report engines as available before a real background probe succeeds
   let cachedAvailability = {
@@ -254,6 +266,25 @@ function createYtDlpService(serviceOptions = {}) {
 
   let inFlightCheck = null;
   let refreshTimer = null;
+  let retryTimer = null;
+  let startupRetryCount = 0;
+  let backgroundStarted = false;
+  let stopped = false;
+
+  function logSanitizedProbeFailure(engineName, err) {
+    const code = err && typeof err.code === 'string' ? err.code : 'PROBE_FAILED';
+    const errnoCode = err && err.diagnostic && err.diagnostic.errnoCode ? err.diagnostic.errnoCode : null;
+    const signal = err && err.diagnostic && err.diagnostic.signal ? err.diagnostic.signal : null;
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn('[ClipFetch] Engine probe failed', {
+        engine: engineName,
+        code,
+        errnoCode,
+        signal,
+        timeoutMs: probeTimeoutMs,
+      });
+    }
+  }
 
   async function probeYtDlp() {
     try {
@@ -262,7 +293,8 @@ function createYtDlpService(serviceOptions = {}) {
         ytDlpAvailable: true,
         ytDlpVersion: String(stdout || '').trim() || null,
       };
-    } catch {
+    } catch (err) {
+      logSanitizedProbeFailure('yt-dlp', err);
       return {
         ytDlpAvailable: false,
         ytDlpVersion: null,
@@ -274,7 +306,8 @@ function createYtDlpService(serviceOptions = {}) {
     try {
       await probeRunner(config.ffmpegBin, ['-version'], { timeoutMs: probeTimeoutMs });
       return { ffmpegAvailable: true };
-    } catch {
+    } catch (err) {
+      logSanitizedProbeFailure('ffmpeg', err);
       return { ffmpegAvailable: false };
     }
   }
@@ -306,9 +339,53 @@ function createYtDlpService(serviceOptions = {}) {
     return { ...cachedAvailability };
   }
 
+  function scheduleStartupRetryIfNeeded(result) {
+    if (stopped || result.ytDlpAvailable || retryTimer || startupRetryCount >= maxStartupRetries) {
+      return;
+    }
+
+    startupRetryCount += 1;
+    // Bounded 15s -> 30s backoff when default retryDelayMs is 15000ms
+    const backoffMs = Math.min(retryDelayMs * 2, retryDelayMs * startupRetryCount);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (stopped) return;
+      void checkAvailability().then((nextResult) => {
+        scheduleStartupRetryIfNeeded(nextResult);
+      });
+    }, backoffMs);
+
+    if (typeof retryTimer.unref === 'function') {
+      retryTimer.unref();
+    }
+  }
+
+  function stopBackgroundHealthChecks() {
+    stopped = true;
+    backgroundStarted = false;
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
   function startBackgroundHealthChecks(intervalMs = defaultRefreshIntervalMs) {
+    if (backgroundStarted) {
+      return stopBackgroundHealthChecks;
+    }
+
+    stopped = false;
+    backgroundStarted = true;
+    startupRetryCount = 0;
+
     // Trigger initial asynchronous probe without blocking HTTP startup or /api/health
-    void checkAvailability();
+    void checkAvailability().then((result) => {
+      scheduleStartupRetryIfNeeded(result);
+    });
 
     if (!refreshTimer && intervalMs > 0) {
       refreshTimer = setInterval(() => {
@@ -319,12 +396,7 @@ function createYtDlpService(serviceOptions = {}) {
       }
     }
 
-    return () => {
-      if (refreshTimer) {
-        clearInterval(refreshTimer);
-        refreshTimer = null;
-      }
-    };
+    return stopBackgroundHealthChecks;
   }
 
   return {

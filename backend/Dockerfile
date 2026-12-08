@@ -26,6 +26,9 @@ RUN mkdir -p /tmp/clipfetch-downloads && chown -R node:node /app /tmp/clipfetch-
 
 USER node
 
+# Verify yt-dlp and FFmpeg execute cleanly as the non-root runtime user
+RUN /usr/local/bin/yt-dlp --version && ffmpeg -version
+
 ENV NODE_ENV=production
 ENV PORT=10000
 

@@ -22,6 +22,7 @@ const config = {
   ytDlpBin: process.env.YTDLP_PATH || 'yt-dlp',
   ffmpegBin: process.env.FFMPEG_PATH || 'ffmpeg',
   maxFileSizeMb: parsePositiveInt(process.env.MAX_FILE_SIZE_MB, 100, 5, 500),
+  engineProbeTimeoutMs: parsePositiveInt(process.env.ENGINE_PROBE_TIMEOUT_MS, 15000, 1000, 60000),
   extractTimeoutMs: parsePositiveInt(process.env.EXTRACT_TIMEOUT_MS, 30000, 5000, 120000),
   downloadTimeoutMs: parsePositiveInt(process.env.DOWNLOAD_TIMEOUT_MS, 120000, 10000, 300000),
   rateLimitWindowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60000, 10000, 3600000),

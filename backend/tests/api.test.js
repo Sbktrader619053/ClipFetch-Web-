@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
 const { createApp } = require('../src/app');
+const config = require('../src/config');
 const { ExtractionError, createYtDlpService } = require('../src/services/ytDlpService');
 const { validateVideoUrl, validateFormatId, sanitizeDownloadFilename } = require('../src/utils/urlValidator');
 
@@ -393,3 +394,226 @@ test('POST /api/download streams video with safe headers and runs temp cleanup',
     await srv.close();
   }
 });
+
+test('Slow yt-dlp startup (>5s) succeeds under 15000ms probe timeout while /api/health stays immediate', async () => {
+  assert.equal(config.engineProbeTimeoutMs, 15000);
+
+  let observedTimeoutMs = null;
+  const service = createYtDlpService({
+    logger: { warn: () => {} },
+    runBinary: async (bin, _args, options) => {
+      if (bin.includes('yt-dlp')) {
+        observedTimeoutMs = options.timeoutMs;
+        // Simulate a 5.2s cold-start Python zipapp execution (> old 5000ms timeout)
+        await new Promise((r) => setTimeout(r, 5200));
+        return { stdout: '2026.06.01\n', stderr: '' };
+      }
+      return { stdout: 'ffmpeg version 7.0\n', stderr: '' };
+    },
+  });
+
+  const stopChecks = service.startBackgroundHealthChecks(0);
+  const srv = await startTestServer(service);
+
+  try {
+    // Health endpoint responds immediately while slow 5.2s yt-dlp startup is still running
+    const start = Date.now();
+    const resEarly = await fetch(`${srv.baseUrl}/api/health`);
+    const elapsedMs = Date.now() - start;
+
+    assert.equal(resEarly.status, 200);
+    assert.ok(elapsedMs < 250, `Expected immediate /api/health, took ${elapsedMs}ms`);
+    const earlyData = await resEarly.json();
+    assert.equal(earlyData.status, 'ok');
+    assert.equal(earlyData.ytDlpAvailable, false);
+
+    // Wait for the 5.2s background probe to complete under the 15s timeout
+    const finalStatus = await service.checkAvailability();
+    assert.equal(observedTimeoutMs, 15000);
+    assert.equal(finalStatus.ytDlpAvailable, true);
+    assert.equal(finalStatus.ytDlpVersion, '2026.06.01');
+    assert.equal(finalStatus.ffmpegAvailable, true);
+
+    const resAfter = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(resAfter.status, 200);
+    const afterData = await resAfter.json();
+    assert.equal(afterData.ytDlpAvailable, true);
+    assert.equal(afterData.ytDlpVersion, '2026.06.01');
+  } finally {
+    stopChecks();
+    await srv.close();
+  }
+});
+
+test('Failed probes log sanitized diagnostics without exposing paths or secrets', async () => {
+  const loggedWarnings = [];
+  const service = createYtDlpService({
+    probeTimeoutMs: 15000,
+    logger: {
+      warn(message, meta) {
+        loggedWarnings.push({ message, meta });
+      },
+    },
+    runBinary: async (bin) => {
+      if (bin.includes('yt-dlp')) {
+        throw new ExtractionError(
+          'The video extraction timed out. Please try again in a moment.',
+          504,
+          'TIMEOUT',
+          { errnoCode: 'ETIMEDOUT', signal: 'SIGTERM', killed: true },
+        );
+      }
+      throw new ExtractionError(
+        'Media processing engine (FFmpeg) is not available on this server.',
+        503,
+        'ENGINE_UNAVAILABLE',
+        { errnoCode: 'ENOENT', signal: null, killed: false },
+      );
+    },
+  });
+
+  const result = await service.checkAvailability();
+  assert.equal(result.ytDlpAvailable, false);
+  assert.equal(result.ffmpegAvailable, false);
+  assert.equal(loggedWarnings.length, 2);
+
+  const ytLog = loggedWarnings.find((w) => w.meta.engine === 'yt-dlp');
+  const ffLog = loggedWarnings.find((w) => w.meta.engine === 'ffmpeg');
+  assert.ok(ytLog);
+  assert.ok(ffLog);
+  assert.equal(ytLog.meta.code, 'TIMEOUT');
+  assert.equal(ytLog.meta.errnoCode, 'ETIMEDOUT');
+  assert.equal(ytLog.meta.signal, 'SIGTERM');
+  assert.equal(ytLog.meta.timeoutMs, 15000);
+  assert.equal(ffLog.meta.code, 'ENGINE_UNAVAILABLE');
+  assert.equal(ffLog.meta.errnoCode, 'ENOENT');
+
+  // Ensure no stack traces or filesystem paths appear in logged metadata
+  const serialized = JSON.stringify(loggedWarnings);
+  assert.equal(serialized.includes('/usr/local/bin'), false);
+  assert.equal(serialized.includes('stack'), false);
+});
+
+test('Bounded startup retry recovers yt-dlp, caps persistent failures, prevents overlapping timers, and keeps /api/health immediate', async () => {
+  // Part A: Recovers on retry #2 and stops further retries
+  let recoveryAttempts = 0;
+  const recoveringService = createYtDlpService({
+    retryDelayMs: 25,
+    maxStartupRetries: 3,
+    logger: { warn: () => {} },
+    runBinary: async (bin) => {
+      if (bin.includes('yt-dlp')) {
+        recoveryAttempts += 1;
+        if (recoveryAttempts < 3) {
+          throw new ExtractionError('Timed out', 504, 'TIMEOUT', { errnoCode: 'ETIMEDOUT', signal: 'SIGTERM', killed: true });
+        }
+        return { stdout: '2026.07.01\n', stderr: '' };
+      }
+      return { stdout: 'ffmpeg version 7.0\n', stderr: '' };
+    },
+  });
+
+  // Calling startBackgroundHealthChecks twice must not schedule overlapping timers/probes
+  const stopA1 = recoveringService.startBackgroundHealthChecks(0);
+  const stopA2 = recoveringService.startBackgroundHealthChecks(0);
+  assert.equal(stopA1, stopA2);
+
+  const srv = await startTestServer(recoveringService);
+  try {
+    // Immediate /api/health response during active retry cycle
+    const start = Date.now();
+    const resMid = await fetch(`${srv.baseUrl}/api/health`);
+    const elapsedMs = Date.now() - start;
+    assert.equal(resMid.status, 200);
+    assert.ok(elapsedMs < 250, `Expected immediate /api/health during retries, took ${elapsedMs}ms`);
+
+    // Wait for initial + 2 retries (25ms + 50ms) to complete
+    await new Promise((r) => setTimeout(r, 150));
+
+    const resRecovered = await fetch(`${srv.baseUrl}/api/health`);
+    const recoveredData = await resRecovered.json();
+    assert.equal(recoveredData.ytDlpAvailable, true);
+    assert.equal(recoveredData.ytDlpVersion, '2026.07.01');
+    assert.equal(recoveryAttempts, 3);
+  } finally {
+    stopA1();
+    await srv.close();
+  }
+
+  // Part B: Persistent failure stops strictly after 1 initial attempt + maxStartupRetries (2) = 3 total
+  let persistentAttempts = 0;
+  const failingService = createYtDlpService({
+    retryDelayMs: 20,
+    maxStartupRetries: 2,
+    logger: { warn: () => {} },
+    runBinary: async (bin) => {
+      if (bin.includes('yt-dlp')) {
+        persistentAttempts += 1;
+        throw new ExtractionError('Unavailable', 503, 'ENGINE_UNAVAILABLE', { errnoCode: 'ENOENT', signal: null, killed: false });
+      }
+      return { stdout: 'ffmpeg version 7.0\n', stderr: '' };
+    },
+  });
+
+  const stopB = failingService.startBackgroundHealthChecks(0);
+  try {
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(persistentAttempts, 3); // 1 initial + 2 bounded retries
+    assert.equal(failingService.getCachedAvailability().ytDlpAvailable, false);
+  } finally {
+    stopB();
+  }
+});
+
+test('Missing executable triggers real ENOENT handling with sanitized diagnostics and immediate /api/health', async () => {
+  const originalBin = config.ytDlpBin;
+  const warnings = [];
+  config.ytDlpBin = 'clipfetch-nonexistent-yt-dlp-binary';
+
+  try {
+    const service = createYtDlpService({
+      probeTimeoutMs: 15000,
+      logger: {
+        warn(message, meta) {
+          warnings.push({ message, meta });
+        },
+      },
+    });
+
+    const status = await service.checkAvailability();
+    assert.equal(status.ytDlpAvailable, false);
+    assert.equal(status.ytDlpVersion, null);
+
+    const ytWarning = warnings.find((w) => w.meta.engine === 'yt-dlp');
+    assert.ok(ytWarning);
+    assert.equal(ytWarning.meta.code, 'ENGINE_UNAVAILABLE');
+    assert.equal(ytWarning.meta.errnoCode, 'ENOENT');
+
+    const srv = await startTestServer(service);
+    try {
+      const start = Date.now();
+      const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+      const elapsedMs = Date.now() - start;
+      assert.equal(healthRes.status, 200);
+      assert.ok(elapsedMs < 250);
+      const healthData = await healthRes.json();
+      assert.equal(healthData.status, 'ok');
+      assert.equal(healthData.ytDlpAvailable, false);
+
+      const extractRes = await fetch(`${srv.baseUrl}/api/extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://www.tiktok.com/@creator/video/999' }),
+      });
+      assert.equal(extractRes.status, 503);
+      const extractData = await extractRes.json();
+      assert.equal(extractData.code, 'ENGINE_UNAVAILABLE');
+      assert.equal(extractData.error.includes('clipfetch-nonexistent'), false);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    config.ytDlpBin = originalBin;
+  }
+});
+
